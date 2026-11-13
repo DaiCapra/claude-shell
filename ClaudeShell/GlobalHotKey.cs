@@ -13,6 +13,8 @@ public sealed class GlobalHotKey : IDisposable
     readonly HwndSource _source;
     readonly Action _pressed;
     bool _registered;
+    uint _modifiers;
+    uint _key;
 
     public GlobalHotKey(IntPtr handle, Action pressed)
     {
@@ -22,8 +24,12 @@ public sealed class GlobalHotKey : IDisposable
         _source.AddHook(OnMessage);
     }
 
+    public bool IsRegistered => _registered;
+
     public bool Register(uint modifiers, uint key)
     {
+        var wasRegistered = _registered;
+
         if (_registered)
         {
             UnregisterHotKey(_handle, Id);
@@ -33,14 +39,32 @@ public sealed class GlobalHotKey : IDisposable
 
         if (_registered)
         {
+            _modifiers = modifiers;
+            _key = key;
             Log.Info($"Hotkey registered (modifiers=0x{modifiers:X}, vk=0x{key:X}).");
-        }
-        else
-        {
-            Log.Warn($"Hotkey registration failed (modifiers=0x{modifiers:X}, vk=0x{key:X}, error={Marshal.GetLastWin32Error()}).");
+
+            return true;
         }
 
-        return _registered;
+        Log.Warn($"Hotkey registration failed (modifiers=0x{modifiers:X}, vk=0x{key:X}, error={Marshal.GetLastWin32Error()}).");
+
+        // The old combo was ours and just freed, so put it back rather than
+        // leaving the user with no hotkey at all.
+        if (wasRegistered)
+        {
+            _registered = RegisterHotKey(_handle, Id, _modifiers | NoRepeat, _key);
+
+            if (_registered)
+            {
+                Log.Info($"Restored previous hotkey (modifiers=0x{_modifiers:X}, vk=0x{_key:X}).");
+            }
+            else
+            {
+                Log.Warn($"Could not restore previous hotkey (error={Marshal.GetLastWin32Error()}).");
+            }
+        }
+
+        return false;
     }
 
     public void Unregister()
@@ -65,7 +89,15 @@ public sealed class GlobalHotKey : IDisposable
         {
             handled = true;
             Log.Info("Hotkey pressed.");
-            _pressed();
+
+            try
+            {
+                _pressed();
+            }
+            catch (Exception e)
+            {
+                Log.Error("Hotkey handler failed.", e);
+            }
         }
 
         return IntPtr.Zero;

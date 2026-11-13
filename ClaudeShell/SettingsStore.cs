@@ -35,9 +35,29 @@ public class SettingsStore
 
             return JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(_path), Options) ?? new AppSettings();
         }
-        catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException)
+        catch (JsonException e)
         {
+            Log.Error($"Settings file is corrupt, using defaults: {_path}", e);
+            BackUpCorruptFile();
             return new AppSettings();
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            Log.Error($"Could not read settings, using defaults: {_path}", e);
+            return new AppSettings();
+        }
+    }
+
+    // Keeps the bad file around so the next Save doesn't overwrite it.
+    void BackUpCorruptFile()
+    {
+        try
+        {
+            File.Copy(_path, _path + ".bad", overwrite: true);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            Log.Error($"Could not back up corrupt settings to {_path}.bad", e);
         }
     }
 

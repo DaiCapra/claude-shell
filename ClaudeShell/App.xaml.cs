@@ -2,12 +2,14 @@
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Interop;
+using System.Windows.Threading;
 
 namespace ClaudeShell;
 
 public partial class App : Application
 {
     const string MutexName = "ClaudeShell.SingleInstance";
+    const string ShowRequestName = "ClaudeShell.ShowRequest";
     static readonly IntPtr PerMonitorAwareV2 = new(-4);
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
@@ -22,6 +24,9 @@ public partial class App : Application
     SettingsWindow? _settingsWindow;
     GlobalHotKey? _hotKey;
     System.Windows.Forms.NotifyIcon? _tray;
+    DispatcherTimer? _retryTimer;
+    EventWaitHandle? _showRequest;
+    ManualResetEvent? _listenerExit;
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -42,6 +47,14 @@ public partial class App : Application
         if (!isFirst)
         {
             Log.Info("Another instance is already running, exiting.");
+
+            // Wake the running instance so the second launch isn't silent.
+            using (var request = new EventWaitHandle(false, EventResetMode.AutoReset, ShowRequestName))
+            {
+                request.Set();
+            }
+
+            Log.Info("Asked the running instance to show the popup.");
             Shutdown();
 
             return;
@@ -79,15 +92,86 @@ public partial class App : Application
 
         _tray = CreateTray();
 
-        if (!RegisterHotKey(_settings.HotKey))
+        _retryTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(30) };
+        _retryTimer.Tick += OnRetryTick;
+
+        RegisterHotKeyOrWarn();
+
+        StartShowRequestListener();
+    }
+
+    void StartShowRequestListener()
+    {
+        _showRequest = new EventWaitHandle(false, EventResetMode.AutoReset, ShowRequestName);
+        _listenerExit = new ManualResetEvent(false);
+
+        var request = _showRequest;
+        var exit = _listenerExit;
+
+        new Thread(() => ListenForShowRequests(request, exit)) { IsBackground = true, Name = "ShowRequest listener" }.Start();
+    }
+
+    void ListenForShowRequests(WaitHandle request, WaitHandle exit)
+    {
+        var handles = new[] { request, exit };
+
+        try
         {
-            _tray.ShowBalloonTip(
-                5000,
-                "Claude Shell",
-                $"{_settings.HotKey.Display} is taken by another app. Pick another in Settings.",
-                System.Windows.Forms.ToolTipIcon.Warning);
+            while (WaitHandle.WaitAny(handles) == 0)
+            {
+                Dispatcher.BeginInvoke(() => OnShowRequest());
+            }
+        }
+        catch (ObjectDisposedException)
+        {
+            // Disposed in OnExit while waiting.
         }
     }
+
+    void OnShowRequest()
+    {
+        if (_hotKey is not null && !_hotKey.IsRegistered && _settingsWindow is null)
+        {
+            RegisterHotKeyOrWarn();
+        }
+
+        _window?.ShowPopup("second launch");
+    }
+
+    void RegisterHotKeyOrWarn()
+    {
+        if (RegisterHotKey(_settings.HotKey))
+        {
+            _retryTimer?.Stop();
+
+            return;
+        }
+
+        WarnHotKeyTaken();
+        _retryTimer?.Start();
+    }
+
+    void OnRetryTick(object? sender, EventArgs e)
+    {
+        // Settings holds the hotkey off on purpose while it is open.
+        if (_settingsWindow is not null)
+        {
+            return;
+        }
+
+        if (RegisterHotKey(_settings.HotKey))
+        {
+            _retryTimer!.Stop();
+            Log.Info("Hotkey registered on retry.");
+        }
+    }
+
+    void WarnHotKeyTaken() =>
+        _tray?.ShowBalloonTip(
+            5000,
+            "Claude Shell",
+            $"{_settings.HotKey.Display} is taken by another app. Pick another in Settings.",
+            System.Windows.Forms.ToolTipIcon.Warning);
 
     // Monitor, power and session changes are the usual suspects when the
     // popup stops appearing after a long run, so record them.
@@ -102,6 +186,11 @@ public partial class App : Application
     protected override void OnExit(ExitEventArgs e)
     {
         Log.Info($"Exiting (code {e.ApplicationExitCode}).");
+
+        _retryTimer?.Stop();
+        _listenerExit?.Set();
+        _showRequest?.Dispose();
+        _listenerExit?.Dispose();
 
         _hotKey?.Dispose();
 
@@ -155,7 +244,7 @@ public partial class App : Application
         _settingsWindow.Closed += (_, _) =>
         {
             _settingsWindow = null;
-            RegisterHotKey(_settings.HotKey);
+            RegisterHotKeyOrWarn();
         };
         _settingsWindow.Show();
         _settingsWindow.Activate();

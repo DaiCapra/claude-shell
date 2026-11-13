@@ -10,6 +10,7 @@ namespace ClaudeShell;
 public partial class MainWindow : Window
 {
     readonly MainViewModel _viewModel;
+    bool _armed;
 
     public MainWindow(MainViewModel viewModel)
     {
@@ -34,20 +35,47 @@ public partial class MainWindow : Window
     public void ShowPopup(string source)
     {
         Log.Info($"Open requested ({source}).");
-        Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, ShowNow);
+        Dispatcher.BeginInvoke(DispatcherPriority.Background, ShowNow);
     }
 
     void ShowNow()
     {
+        // Hotkey while open: close instead of reopening.
+        if (IsVisible && IsActive)
+        {
+            Log.Info("Toggle: hiding.");
+            Hide();
+            return;
+        }
+
         try
         {
-            _viewModel.Filter = "";
-            _viewModel.Refresh();
-
+            // Deactivation before the first activation is ignored (see OnDeactivated).
+            _armed = false;
             Show();
             CenterOnCursorScreen();
             ForceForeground();
             var activated = Activate();
+
+            if (!IsActive)
+            {
+                // Topmost toggle forces the z-order change Windows needs to grant activation.
+                Topmost = true;
+                Topmost = false;
+                activated = Activate();
+                Log.Info($"Activation retry: active={IsActive}.");
+            }
+
+            try
+            {
+                _viewModel.Filter = "";
+                _viewModel.Refresh();
+            }
+            catch (Exception e)
+            {
+                Log.Error("Refreshing projects failed.", e);
+            }
+
             FilterBox.Focus();
             FilterBox.SelectAll();
 
@@ -153,9 +181,22 @@ public partial class MainWindow : Window
     [DllImport("user32.dll")]
     static extern bool BringWindowToTop(IntPtr hWnd);
 
+    protected override void OnActivated(EventArgs e)
+    {
+        base.OnActivated(e);
+        _armed = true;
+    }
+
     protected override void OnDeactivated(EventArgs e)
     {
         base.OnDeactivated(e);
+
+        if (!_armed)
+        {
+            Log.Info("Deactivated before first activation, ignoring.");
+            return;
+        }
+
         Log.Info("Deactivated, hiding.");
         Hide();
     }

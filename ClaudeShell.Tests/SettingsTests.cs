@@ -82,4 +82,15 @@ public sealed class SettingsTests : IDisposable
 
         Assert.Equal(HotKeySetting.Default, new SettingsStore(SettingsPath).Load().HotKey);
     }
+
+    [Fact]
+    public void Load_backs_up_a_corrupt_file_before_returning_defaults()
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(SettingsPath)!);
+        File.WriteAllText(SettingsPath, "{ not json");
+
+        new SettingsStore(SettingsPath).Load();
+
+        Assert.Equal("{ not json", File.ReadAllText(SettingsPath + ".bad"));
+    }
 }
