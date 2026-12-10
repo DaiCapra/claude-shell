@@ -15,6 +15,11 @@ public partial class App : Application
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     static extern bool SetProcessDpiAwarenessContext(IntPtr value);
 
+    const int AsfwAny = -1;
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern bool AllowSetForegroundWindow(int processId);
+
     readonly SettingsStore _store = new();
     readonly IProjectLauncher _launcher = new ProcessProjectLauncher();
 
@@ -24,6 +29,7 @@ public partial class App : Application
     SettingsWindow? _settingsWindow;
     GlobalHotKey? _hotKey;
     System.Windows.Forms.NotifyIcon? _tray;
+    System.Windows.Forms.ToolStripMenuItem? _hotKeyStatusItem;
     DispatcherTimer? _retryTimer;
     EventWaitHandle? _showRequest;
     ManualResetEvent? _listenerExit;
@@ -49,6 +55,10 @@ public partial class App : Application
             Log.Info("Another instance is already running, exiting.");
 
             // Wake the running instance so the second launch isn't silent.
+            // We were just launched by the user, so we hold foreground rights;
+            // pass them on so the popup can take focus.
+            AllowSetForegroundWindow(AsfwAny);
+
             using (var request = new EventWaitHandle(false, EventResetMode.AutoReset, ShowRequestName))
             {
                 request.Set();
@@ -162,6 +172,7 @@ public partial class App : Application
         if (RegisterHotKey(_settings.HotKey))
         {
             _retryTimer!.Stop();
+            UpdateHotKeyStatus();
             Log.Info("Hotkey registered on retry.");
         }
     }
@@ -174,13 +185,33 @@ public partial class App : Application
             System.Windows.Forms.ToolTipIcon.Warning);
 
     // Monitor, power and session changes are the usual suspects when the
-    // popup stops appearing after a long run, so record them.
-    static void WatchSystemEvents()
+    // popup stops appearing after a long run, so record them. Resume and
+    // logon can also drop the hotkey, so re-assert it there.
+    void WatchSystemEvents()
     {
         Microsoft.Win32.SystemEvents.DisplaySettingsChanged += (_, _) =>
             Log.Info($"Display settings changed: {string.Join(", ", System.Windows.Forms.Screen.AllScreens.Select(s => s.Bounds))}.");
-        Microsoft.Win32.SystemEvents.PowerModeChanged += (_, args) => Log.Info($"Power mode changed: {args.Mode}.");
-        Microsoft.Win32.SystemEvents.SessionSwitch += (_, args) => Log.Info($"Session switch: {args.Reason}.");
+        Microsoft.Win32.SystemEvents.PowerModeChanged += (_, args) =>
+        {
+            Log.Info($"Power mode changed: {args.Mode}.");
+
+            if (args.Mode == Microsoft.Win32.PowerModes.Resume)
+            {
+                // These events fire on a system thread, so hop to the UI thread.
+                Dispatcher.BeginInvoke(() => ReassertHotKey("resume"));
+            }
+        };
+        Microsoft.Win32.SystemEvents.SessionSwitch += (_, args) =>
+        {
+            Log.Info($"Session switch: {args.Reason}.");
+
+            if (args.Reason is Microsoft.Win32.SessionSwitchReason.SessionUnlock
+                or Microsoft.Win32.SessionSwitchReason.SessionLogon
+                or Microsoft.Win32.SessionSwitchReason.RemoteConnect)
+            {
+                Dispatcher.BeginInvoke(() => ReassertHotKey(args.Reason.ToString()));
+            }
+        };
     }
 
     protected override void OnExit(ExitEventArgs e)
@@ -205,11 +236,73 @@ public partial class App : Application
         base.OnExit(e);
     }
 
-    bool RegisterHotKey(HotKeySetting hotKey) =>
-        _hotKey!.Register((uint)hotKey.Modifiers, (uint)KeyInterop.VirtualKeyFromKey(hotKey.Key));
+    bool RegisterHotKey(HotKeySetting hotKey)
+    {
+        var registered = _hotKey!.Register((uint)hotKey.Modifiers, (uint)KeyInterop.VirtualKeyFromKey(hotKey.Key));
+        UpdateHotKeyStatus();
+
+        return registered;
+    }
+
+    void ReassertHotKey(string reason)
+    {
+        // Settings owns the hotkey while it is open and re-registers it on close.
+        if (_hotKey is null || _settingsWindow is not null)
+        {
+            return;
+        }
+
+        Log.Info($"Re-asserting hotkey after {reason}.");
+
+        if (!_hotKey.IsRegistered)
+        {
+            RegisterHotKeyOrWarn();
+
+            return;
+        }
+
+        // Registration can be lost silently. Re-registering heals that. On failure
+        // GlobalHotKey tries to restore the previous combo.
+        if (RegisterHotKey(_settings.HotKey))
+        {
+            Log.Info("Hotkey re-registered.");
+        }
+        else if (_hotKey.IsRegistered)
+        {
+            Log.Info("Hotkey refresh failed, previous combo kept.");
+        }
+        else
+        {
+            // Another app grabbed it in the gap: warn and keep retrying.
+            Log.Warn("Hotkey lost during refresh.");
+            RegisterHotKeyOrWarn();
+        }
+    }
+
+    void UpdateHotKeyStatus()
+    {
+        if (_hotKeyStatusItem is null)
+        {
+            return;
+        }
+
+        if (_settingsWindow is not null)
+        {
+            _hotKeyStatusItem.Text = "Hotkey: paused while Settings is open";
+        }
+        else if (_hotKey?.IsRegistered == true)
+        {
+            _hotKeyStatusItem.Text = $"Hotkey: {_settings.HotKey.Display} (active)";
+        }
+        else
+        {
+            _hotKeyStatusItem.Text = $"Hotkey: {_settings.HotKey.Display} is taken - retrying";
+        }
+    }
 
     bool ChangeHotKey(HotKeySetting hotKey)
     {
+        // Registering checks the combo is free.
         if (!RegisterHotKey(hotKey))
         {
             return false;
@@ -217,6 +310,14 @@ public partial class App : Application
 
         _settings = _settings with { HotKey = hotKey };
         _store.Save(_settings);
+
+        // Keep it paused while Settings is open, so pressing it again reaches the
+        // shortcut box instead of opening the popup. Closing re-registers it.
+        if (_settingsWindow is not null)
+        {
+            _hotKey!.Unregister();
+            UpdateHotKeyStatus();
+        }
 
         return true;
     }
@@ -241,6 +342,8 @@ public partial class App : Application
         _hotKey!.Unregister();
 
         _settingsWindow = new SettingsWindow(_settings.HotKey, ChangeHotKey, OpenSettingsFolder);
+        // Must come after the assignment, or the status would read as "taken".
+        UpdateHotKeyStatus();
         _settingsWindow.Closed += (_, _) =>
         {
             _settingsWindow = null;
@@ -253,6 +356,9 @@ public partial class App : Application
     System.Windows.Forms.NotifyIcon CreateTray()
     {
         var menu = new System.Windows.Forms.ContextMenuStrip();
+        _hotKeyStatusItem = new System.Windows.Forms.ToolStripMenuItem { Enabled = false };
+        menu.Items.Add(_hotKeyStatusItem);
+        menu.Items.Add(new System.Windows.Forms.ToolStripSeparator());
         menu.Items.Add("Open", null, (_, _) => _window?.ShowPopup("tray menu"));
         menu.Items.Add("Settings", null, (_, _) => ShowSettings());
         menu.Items.Add("Quit", null, (_, _) => Quit());

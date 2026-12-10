@@ -10,7 +10,7 @@ namespace ClaudeShell;
 public partial class MainWindow : Window
 {
     readonly MainViewModel _viewModel;
-    bool _armed;
+    readonly PopupState _state = new();
 
     public MainWindow(MainViewModel viewModel)
     {
@@ -41,7 +41,7 @@ public partial class MainWindow : Window
     void ShowNow()
     {
         // Hotkey while open: close instead of reopening.
-        if (IsVisible && IsActive)
+        if (_state.ShouldToggleClosed(IsVisible, IsActive))
         {
             Log.Info("Toggle: hiding.");
             Hide();
@@ -50,18 +50,25 @@ public partial class MainWindow : Window
 
         try
         {
-            // Deactivation before the first activation is ignored (see OnDeactivated).
-            _armed = false;
+            // Place before Show so the first frame is already on the target monitor.
+            // The post-Show call below still runs if the pre-Show rect was empty.
+            new WindowInteropHelper(this).EnsureHandle();
+            CenterOnCursorScreen();
+
+            // Deactivation before the next activation is ignored (see OnDeactivated).
+            _state.Showing();
             Show();
             CenterOnCursorScreen();
-            ForceForeground();
+            BringToForeground();
             var activated = Activate();
 
             if (!IsActive)
             {
                 // Topmost toggle forces the z-order change Windows needs to grant activation.
-                Topmost = true;
-                Topmost = false;
+                // Flip and restore, so the window keeps the Topmost set in XAML.
+                var wasTopmost = Topmost;
+                Topmost = !wasTopmost;
+                Topmost = wasTopmost;
                 activated = Activate();
                 Log.Info($"Activation retry: active={IsActive}.");
             }
@@ -80,10 +87,21 @@ public partial class MainWindow : Window
             FilterBox.SelectAll();
 
             var handle = new WindowInteropHelper(this).Handle;
+            var foregroundIsUs = GetForegroundWindow() == handle;
+
+            // WPF only raises Activated when its IsActive flips, and IsActive can
+            // be stale (left true after a hide that never sent WM_ACTIVATE). If we
+            // really own the foreground now, arm directly so the next
+            // deactivation hides the popup instead of being ignored.
+            if (foregroundIsUs)
+            {
+                _state.Activated();
+            }
+
             GetWindowRect(handle, out var rect);
             Log.Info(
                 $"Shown: visible={IsVisible}, activated={activated}, active={IsActive}, " +
-                $"foregroundIsUs={GetForegroundWindow() == handle}, " +
+                $"foregroundIsUs={foregroundIsUs}, " +
                 $"rect=({rect.Left},{rect.Top})-({rect.Right},{rect.Bottom}), projects={_viewModel.Projects.Count}.");
         }
         catch (Exception e)
@@ -93,33 +111,55 @@ public partial class MainWindow : Window
     }
 
     // CenterScreen only applies on the first Show. Re-center every time on
-    // the monitor under the cursor, so a monitor change while hidden can't
-    // leave the popup off-screen.
+    // the monitor under the mouse, so the popup follows where you're working
+    // and a monitor change while hidden can't leave it off-screen.
     void CenterOnCursorScreen()
     {
         var handle = new WindowInteropHelper(this).Handle;
-        var area = System.Windows.Forms.Screen.FromPoint(System.Windows.Forms.Cursor.Position).WorkingArea;
+        var screen = System.Windows.Forms.Screen.FromPoint(System.Windows.Forms.Cursor.Position);
+        var area = screen.WorkingArea;
 
-        if (!GetWindowRect(handle, out var rect))
+        // Moving onto a monitor with different scaling resizes the window
+        // (WM_DPICHANGED), so center a second time with the new size.
+        for (var attempt = 0; attempt < 2; attempt++)
         {
-            Log.Warn($"GetWindowRect failed (error={Marshal.GetLastWin32Error()}).");
-            return;
-        }
+            if (!GetWindowRect(handle, out var rect))
+            {
+                Log.Warn($"GetWindowRect failed (error={Marshal.GetLastWin32Error()}).");
+                return;
+            }
 
-        var width = rect.Right - rect.Left;
-        var height = rect.Bottom - rect.Top;
-        var x = area.Left + Math.Max(0, (area.Width - width) / 2);
-        var y = area.Top + Math.Max(0, (area.Height - height) / 2);
+            var width = rect.Right - rect.Left;
+            var height = rect.Bottom - rect.Top;
 
-        if (!SetWindowPos(handle, IntPtr.Zero, x, y, 0, 0, SwpNoSize | SwpNoZOrder | SwpNoActivate))
-        {
-            Log.Warn($"SetWindowPos failed (error={Marshal.GetLastWin32Error()}).");
+            // An unshown window may report 0x0; nothing to center yet.
+            if (width == 0 || height == 0)
+            {
+                return;
+            }
+
+            var x = area.Left + Math.Max(0, (area.Width - width) / 2);
+            var y = area.Top + Math.Max(0, (area.Height - height) / 2);
+
+            if (rect.Left == x && rect.Top == y)
+            {
+                return;
+            }
+
+            if (!SetWindowPos(handle, IntPtr.Zero, x, y, 0, 0, SwpNoSize | SwpNoZOrder | SwpNoActivate))
+            {
+                Log.Warn($"SetWindowPos failed (error={Marshal.GetLastWin32Error()}).");
+                return;
+            }
         }
     }
 
-    // Windows refuses SetForegroundWindow from background apps. Attaching to
-    // the current foreground thread's input lets us take focus anyway.
-    void ForceForeground()
+    // We're allowed to take the foreground because we're handling our own
+    // hotkey, or a second launch called AllowSetForegroundWindow for us.
+    // Don't AttachThreadInput to the foreground thread: sharing input with
+    // another app's UI thread (often Explorer) can hang it or leave its
+    // modifier keys stuck.
+    void BringToForeground()
     {
         var handle = new WindowInteropHelper(this).Handle;
         var foreground = GetForegroundWindow();
@@ -129,22 +169,10 @@ public partial class MainWindow : Window
             return;
         }
 
-        var foregroundThread = GetWindowThreadProcessId(foreground, IntPtr.Zero);
-        var thisThread = GetCurrentThreadId();
-        var attached = foregroundThread != 0 && foregroundThread != thisThread &&
-            AttachThreadInput(foregroundThread, thisThread, true);
-
         var setForeground = SetForegroundWindow(handle);
         BringWindowToTop(handle);
 
-        if (attached)
-        {
-            AttachThreadInput(foregroundThread, thisThread, false);
-        }
-
-        Log.Info(
-            $"ForceForeground: previous=0x{foreground:X}, thread={foregroundThread}, " +
-            $"attached={attached}, setForeground={setForeground}.");
+        Log.Info($"BringToForeground: previous=0x{foreground:X}, setForeground={setForeground}.");
     }
 
     const uint SwpNoSize = 0x0001;
@@ -167,15 +195,6 @@ public partial class MainWindow : Window
     static extern IntPtr GetForegroundWindow();
 
     [DllImport("user32.dll")]
-    static extern uint GetWindowThreadProcessId(IntPtr hWnd, IntPtr processId);
-
-    [DllImport("kernel32.dll")]
-    static extern uint GetCurrentThreadId();
-
-    [DllImport("user32.dll")]
-    static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool attach);
-
-    [DllImport("user32.dll")]
     static extern bool SetForegroundWindow(IntPtr hWnd);
 
     [DllImport("user32.dll")]
@@ -184,14 +203,14 @@ public partial class MainWindow : Window
     protected override void OnActivated(EventArgs e)
     {
         base.OnActivated(e);
-        _armed = true;
+        _state.Activated();
     }
 
     protected override void OnDeactivated(EventArgs e)
     {
         base.OnDeactivated(e);
 
-        if (!_armed)
+        if (!_state.ShouldHideOnDeactivate())
         {
             Log.Info("Deactivated before first activation, ignoring.");
             return;

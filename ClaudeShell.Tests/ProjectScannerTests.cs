@@ -103,6 +103,20 @@ public sealed class ProjectScannerTests : IDisposable
     }
 
     [Fact]
+    public void Falls_back_to_an_older_session_when_the_newest_has_no_cwd()
+    {
+        var dir = MakeWorkDir("a");
+        AddSession("a", dir, new DateTime(2026, 1, 1), "old.jsonl");
+        AddSession("a", null, new DateTime(2026, 3, 1), "titleonly.jsonl");
+
+        var project = Assert.Single(new ProjectScanner(_root).Scan());
+
+        Assert.Equal(dir, project.Path);
+        Assert.Equal(new DateTime(2026, 3, 1), project.LastUsed);
+        Assert.Equal(2, project.SessionCount);
+    }
+
+    [Fact]
     public void Merges_entries_with_the_same_cwd_and_keeps_the_newest()
     {
         var dir = MakeWorkDir("a");

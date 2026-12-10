@@ -62,7 +62,19 @@ public class ProjectScanner : IProjectScanner
             return null;
         }
 
-        var cwd = ReadCwd(newest.FullName);
+        // Sessions that never got a user message hold only a title and have no cwd,
+        // so fall back to older sessions until one reveals the folder.
+        string? cwd = null;
+
+        foreach (var session in sessions)
+        {
+            cwd = ReadCwd(session.FullName);
+
+            if (cwd is not null)
+            {
+                break;
+            }
+        }
 
         return cwd is null
             ? null

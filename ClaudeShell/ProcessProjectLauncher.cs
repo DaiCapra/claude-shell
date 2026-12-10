@@ -5,8 +5,12 @@ namespace ClaudeShell;
 
 public class ProcessProjectLauncher : IProjectLauncher
 {
-    public void OpenInExplorer(string path) =>
-        Start("explorer.exe", [path]);
+    // Let the shell open the folder (it reuses the running Explorer) rather
+    // than spawning explorer.exe as a child that inherits our handles.
+    public void OpenInExplorer(string path)
+    {
+        using var process = Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
+    }
 
     public void OpenClaude(string path)
     {
@@ -25,7 +29,7 @@ public class ProcessProjectLauncher : IProjectLauncher
             info.ArgumentList.Add(argument);
         }
 
-        Process.Start(info);
+        using var process = Process.Start(info);
     }
 
     static bool TryStart(string file, string[] arguments)
@@ -51,6 +55,6 @@ public class ProcessProjectLauncher : IProjectLauncher
             info.ArgumentList.Add(argument);
         }
 
-        Process.Start(info);
+        using var process = Process.Start(info);
     }
 }
